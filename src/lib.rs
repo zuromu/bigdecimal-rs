@@ -498,7 +498,12 @@ impl BigDecimal {
         }
     }
 
-    /// Return a new BigDecimal object with precision set to new value
+    /// Return a new BigDecimal object with precision set to new value,
+    /// rounding using the default rounding mode if precision is reduced.
+    ///
+    /// Default rounding mode is `HalfEven`, configured at compile-time
+    /// by `RUST_BIGDECIMAL_DEFAULT_ROUNDING_MODE`.
+    /// Passing `0` returns zero.
     ///
     /// ```
     /// # use bigdecimal::*;
@@ -514,32 +519,12 @@ impl BigDecimal {
     /// assert_eq!(scale, 9);
     /// ```
     pub fn with_prec(&self, prec: u64) -> BigDecimal {
-        let digits = self.digits();
-
-        match digits.cmp(&prec) {
-            Ordering::Greater => {
-                let diff = digits - prec;
-                let p = ten_to_the(diff);
-                let (mut q, r) = self.int_val.div_rem(&p);
-
-                // check for "leading zero" in remainder term; otherwise round
-                if p < 10 * &r {
-                    q += get_rounding_term(&r);
-                }
-
-                BigDecimal {
-                    int_val: q,
-                    scale: self.scale - diff as i64,
-                }
+        match stdlib::num::NonZeroU64::new(prec) {
+            None => BigDecimal::zero(),
+            Some(prec) => {
+                let mode = Context::default().rounding_mode();
+                self.with_precision_round(prec, mode)
             }
-            Ordering::Less => {
-                let diff = prec - digits;
-                BigDecimal {
-                    int_val: &self.int_val * ten_to_the(diff),
-                    scale: self.scale + diff as i64,
-                }
-            }
-            Ordering::Equal => self.clone(),
         }
     }
 
@@ -1896,23 +1881,94 @@ mod bigdecimal_tests {
         }
     }
 
-    #[test]
-    fn test_with_prec() {
-        let vals = vec![
-            ("7", 1, "7"),
-            ("7", 2, "7.0"),
-            ("895", 2, "900"),
-            ("8934", 2, "8900"),
-            ("8934", 1, "9000"),
-            ("1.0001", 5, "1.0001"),
-            ("1.0001", 4, "1"),
-            ("1.00009", 6, "1.00009"),
-            ("1.00009", 5, "1.0001"),
-            ("1.00009", 4, "1.000"),
-        ];
-        for &(x, p, y) in vals.iter() {
-            let a = BigDecimal::from_str(x).unwrap().with_prec(p);
-            assert_eq!(a, BigDecimal::from_str(y).unwrap());
+    mod with_prec {
+        use super::*;
+
+        macro_rules! impl_test {
+            ( $name:ident: $input:literal, $prec:literal => $expected_int:literal, $expected_scale:literal ) => {
+                #[test]
+                fn $name() {
+                    let n: BigDecimal = $input.parse().unwrap();
+                    let expected: num_bigint::BigInt = $expected_int.parse().unwrap();
+
+                    let BigDecimal { int_val, scale } = n.with_prec($prec);
+                    assert_eq!(int_val, expected);
+                    assert_eq!(scale, $expected_scale);
+                }
+            };
+        }
+
+        impl_test!(case_7_1: "7", 1 => "7", 0);
+        impl_test!(case_7_2: "7", 2 => "70", 1);
+        impl_test!(case_895_2: "895", 2 => "90", -1);
+        impl_test!(case_n895_2: "-895", 2 => "-90", -1);
+        impl_test!(case_8934_2: "8934", 2 => "89", -2);
+        impl_test!(case_8934_1: "8934", 1 => "9", -3);
+        impl_test!(case_8934_5: "8934", 5 => "89340", 1);
+        impl_test!(case_1d0001_4: "1.0001", 4 => "1000", 3);
+        impl_test!(case_1d0001_5: "1.0001", 5 => "10001", 4);
+        impl_test!(case_1d0001_6: "1.0001", 6 => "100010", 5);
+        impl_test!(case_1d00009_4: "1.00009", 4 => "1000", 3);
+        impl_test!(case_1d00009_5: "1.00009", 5 => "10001", 4);
+        impl_test!(case_1d00009_6: "1.00009", 6 => "100009", 5);
+        impl_test!(case_77332e90_2: "77332e90", 2 => "77", -93);
+        impl_test!(case_77332e90_5: "77332e90", 5 => "77332", -90);
+        impl_test!(case_77332e90_6: "77332e90", 6 => "773320", -89);
+
+        impl_test!(case_n11248223en4_2: "-11248223e-4", 2 => "-11", -2);
+        impl_test!(case_n11248223en4_3: "-11248223e-4", 3 => "-112", -1);
+        impl_test!(case_n11248223en4_4: "-11248223e-4", 4 => "-1125", 0);
+        impl_test!(case_n11248223en4_8: "-11248223e-4", 8 => "-11248223", 4);
+        impl_test!(case_n11248223en4_9: "-11248223e-4", 9 => "-112482230", 5);
+
+        impl_test!(case_0_0: "0", 0 => "0", 0);
+        impl_test!(case_0_3: "0", 3 => "0", 2);
+        impl_test!(case_1_0: "1", 0 => "0", 0);
+        impl_test!(case_n1_0: "-1", 0 => "0", 0);
+
+        impl_test!(case_1d234_2: "1.234", 2 => "12", 1);
+        impl_test!(case_n1d234_2: "-1.234", 2 => "-12", 1);
+        impl_test!(case_1d25_2: "1.25", 2 => "12", 1);
+        impl_test!(case_n1d25_2: "-1.25", 2 => "-12", 1);
+        impl_test!(case_1d35_2: "1.35", 2 => "14", 1);
+        impl_test!(case_n1d35_2: "-1.35", 2 => "-14", 1);
+        impl_test!(case_1d545_3: "1.545", 3 => "154", 2);
+        impl_test!(case_n1d545_3: "-1.545", 3 => "-154", 2);
+        impl_test!(case_1d555_3: "1.555", 3 => "156", 2);
+        impl_test!(case_n1d555_3: "-1.555", 3 => "-156", 2);
+        impl_test!(case_n1d9_1: "-1.9", 1 => "-2", 0);
+        impl_test!(case_9999d444455556666_14: "9999.444455556666", 14 => "99994444555567", 10);
+        impl_test!(case_n9999d444455556666_14: "-9999.444455556666", 14 => "-99994444555567", 10);
+        impl_test!(case_12345678987654321d123456789_25: "12345678987654321.123456789", 25 => "1234567898765432112345679", 8);
+        impl_test!(case_n12345678987654321d123456789_25: "-12345678987654321.123456789", 25 => "-1234567898765432112345679", 8);
+
+        #[test]
+        fn matches_round_for_positive_and_negative() {
+            let cases = [
+                ("1.555", 3, 2),
+                ("-1.555", 3, 2),
+                ("1.545", 3, 2),
+                ("-1.545", 3, 2),
+                ("1.25", 2, 1),
+                ("-1.25", 2, 1),
+                ("1.35", 2, 1),
+                ("-1.35", 2, 1),
+                ("-9999.444455556666", 14, 10),
+                ("-12345678987654321.123456789", 25, 8),
+            ];
+            for &(s, prec, round_digits) in &cases {
+                let n: BigDecimal = s.parse().unwrap();
+                let by_prec = n.with_prec(prec);
+                let by_round = n.round(round_digits);
+                assert_eq!(
+                    by_prec.as_bigint_and_scale(),
+                    by_round.as_bigint_and_scale(),
+                    "mismatch for {} with prec={}, round={}",
+                    s,
+                    prec,
+                    round_digits
+                );
+            }
         }
     }
 
