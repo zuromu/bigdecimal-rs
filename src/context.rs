@@ -212,8 +212,7 @@ impl Context {
         A: Into<BigDecimalRef<'a>>,
         B: Into<BigDecimalRef<'b>>,
     {
-        let sum = a.into() + b.into();
-        *dest = sum.with_precision_round(self.precision, self.rounding)
+        *dest = arithmetic::addition::add_bigdecimal_refs(a, b, Some(self));
     }
 }
 
@@ -259,6 +258,191 @@ mod test_context {
         let expected: BigDecimal =
             "209682.134972197165534775309".parse().unwrap();
         assert_eq!(sum, expected);
+    }
+
+    #[test]
+    fn add_refs_large_exponent_gap_dectest_addx447_and_addx457() {
+        let one: BigDecimal = "1".parse().unwrap();
+        let ten: BigDecimal = "10".parse().unwrap();
+        let tiny_neg: BigDecimal = "-77e-9999999".parse().unwrap();
+        let tiny_pos: BigDecimal = "77e-9999999".parse().unwrap();
+
+        let ctx = Context::default().with_prec(9).unwrap();
+
+        // decTest addx447: 1 + -77e-9999999 at precision 9 (HalfEven)
+        assert_eq!(ctx.add_refs(&one, &tiny_neg), one);
+        assert_eq!(ctx.add_refs(&tiny_neg, &one), one);
+
+        // decTest addx457: 10 + -77e-9999999 at precision 9 (HalfEven)
+        assert_eq!(ctx.add_refs(&ten, &tiny_neg), ten);
+        assert_eq!(ctx.add_refs(&tiny_neg, &ten), ten);
+
+        // Rounding modes that move toward zero / -infinity drop 1 to 0.999999999
+        let expected_down: BigDecimal = "0.999999999".parse().unwrap();
+        for &mode in &[RoundingMode::Down, RoundingMode::Floor, RoundingMode::Up05] {
+            let c = ctx.with_rounding_mode(mode);
+            assert_eq!(c.add_refs(&one, &tiny_neg), expected_down, "mode={:?}", mode);
+            assert_eq!(c.add_refs(&tiny_neg, &one), expected_down, "mode={:?}", mode);
+        }
+
+        // Same-sign tiny positive operand bumps 1 up for Up / Ceiling / Up05
+        let expected_up: BigDecimal = "1.00000001".parse().unwrap();
+        for &mode in &[RoundingMode::Up, RoundingMode::Ceiling, RoundingMode::Up05] {
+            let c = ctx.with_rounding_mode(mode);
+            assert_eq!(c.add_refs(&one, &tiny_pos), expected_up, "mode={:?}", mode);
+            assert_eq!(c.add_refs(&tiny_pos, &one), expected_up, "mode={:?}", mode);
+        }
+        for &mode in &[
+            RoundingMode::Down,
+            RoundingMode::Floor,
+            RoundingMode::HalfUp,
+            RoundingMode::HalfDown,
+            RoundingMode::HalfEven,
+        ] {
+            let c = ctx.with_rounding_mode(mode);
+            assert_eq!(c.add_refs(&one, &tiny_pos), one, "mode={:?}", mode);
+        }
+
+        // Large positive exponent on the dominant operand
+        let big_pos: BigDecimal = "1e9999999".parse().unwrap();
+        let neg_77: BigDecimal = "-77".parse().unwrap();
+        assert_eq!(ctx.add_refs(&big_pos, &neg_77), big_pos);
+        assert_eq!(
+            ctx.with_rounding_mode(RoundingMode::Down)
+                .add_refs(&big_pos, &neg_77),
+            "9.99999999e9999998".parse::<BigDecimal>().unwrap()
+        );
+
+        // Dominant operand already has more than prec + 2 digits
+        let long_lhs: BigDecimal = "1.234567890123456789".parse().unwrap();
+        let expected_long: BigDecimal = "1.23456789".parse().unwrap();
+        assert_eq!(ctx.add_refs(&long_lhs, &tiny_neg), expected_long);
+        assert_eq!(
+            ctx.with_rounding_mode(RoundingMode::Up)
+                .add_refs(&long_lhs, &tiny_neg),
+            "1.23456790".parse::<BigDecimal>().unwrap()
+        );
+
+        // Verify add_refs_into also uses the fast path
+        let mut dest = BigDecimal::zero();
+        ctx.add_refs_into(&one, &tiny_neg, &mut dest);
+        assert_eq!(dest, one);
+    }
+
+    #[test]
+    fn add_refs_extreme_scale_gap_no_overflow() {
+        let ctx = Context::default().with_prec(9).unwrap();
+
+        let huge = BigDecimal::new(BigInt::from(1), -5_000_000_000_000_000_000);
+        let tiny_neg = BigDecimal::new(BigInt::from(-77), 5_000_000_000_000_000_000);
+        let tiny_pos = BigDecimal::new(BigInt::from(77), 5_000_000_000_000_000_000);
+
+        assert_eq!(ctx.add_refs(&huge, &tiny_neg), huge);
+        assert_eq!(ctx.add_refs(&tiny_neg, &huge), huge);
+        assert_eq!(
+            ctx.with_rounding_mode(RoundingMode::Down)
+                .add_refs(&huge, &tiny_neg),
+            BigDecimal::new(BigInt::from(999_999_999), -4_999_999_999_999_999_991)
+        );
+        assert_eq!(
+            ctx.with_rounding_mode(RoundingMode::Up)
+                .add_refs(&huge, &tiny_pos),
+            BigDecimal::new(BigInt::from(100_000_001), -4_999_999_999_999_999_992)
+        );
+
+        // Scale difference near u64::MAX (i64::MAX - (-9e18) > i64::MAX)
+        let max_mag = BigDecimal::new(BigInt::from(1), -9_000_000_000_000_000_000);
+        let min_mag = BigDecimal::new(BigInt::from(-77), i64::MAX);
+        assert_eq!(ctx.add_refs(&max_mag, &min_mag), max_mag);
+        assert_eq!(
+            ctx.with_rounding_mode(RoundingMode::Down)
+                .add_refs(&max_mag, &min_mag),
+            BigDecimal::new(BigInt::from(999_999_999), -8_999_999_999_999_999_991)
+        );
+    }
+
+    #[test]
+    fn add_refs_sticky_matches_exact_all_rounding_modes() {
+        let modes = [
+            RoundingMode::Up,
+            RoundingMode::Down,
+            RoundingMode::Ceiling,
+            RoundingMode::Floor,
+            RoundingMode::HalfUp,
+            RoundingMode::HalfDown,
+            RoundingMode::HalfEven,
+            RoundingMode::Up05,
+        ];
+        let bigs = [
+            "1",
+            "-1",
+            "10",
+            "-10",
+            "1.000",
+            "1.5",
+            "-1.5",
+            "2.5",
+            "-2.5",
+            "5",
+            "-5",
+            "9.99999999",
+            "-9.99999999",
+            "1.000000005",
+            "-1.000000005",
+            "1.23456789012345",
+            "-1.23456789012345",
+        ];
+        let smalls = [
+            "1e-2",
+            "-1e-2",
+            "5e-2",
+            "-5e-2",
+            "99e-4",
+            "-99e-4",
+            "1e-5",
+            "-1e-5",
+            "77e-12",
+            "-77e-12",
+            "77e-25",
+            "-77e-25",
+            "0",
+            "0e-25",
+        ];
+        let precs = [1u64, 2, 5, 9];
+
+        for &prec in &precs {
+            for &mode in &modes {
+                let ctx = Context::default()
+                    .with_prec(prec)
+                    .unwrap()
+                    .with_rounding_mode(mode);
+
+                for big_str in &bigs {
+                    let big: BigDecimal = big_str.parse().unwrap();
+                    for small_str in &smalls {
+                        let small: BigDecimal = small_str.parse().unwrap();
+                        let expected = (big.clone() + small.clone())
+                            .with_precision_round(ctx.precision(), ctx.rounding_mode());
+
+                        let ab = ctx.add_refs(&big, &small);
+                        let ba = ctx.add_refs(&small, &big);
+
+                        assert_eq!(
+                            ab.as_bigint_and_scale(),
+                            expected.as_bigint_and_scale(),
+                            "mismatch for ({}) + ({}) prec={} mode={:?}",
+                            big_str, small_str, prec, mode
+                        );
+                        assert_eq!(
+                            ba.as_bigint_and_scale(),
+                            expected.as_bigint_and_scale(),
+                            "mismatch for ({}) + ({}) prec={} mode={:?}",
+                            small_str, big_str, prec, mode
+                        );
+                    }
+                }
+            }
+        }
     }
 
     mod round_decimal_ref {

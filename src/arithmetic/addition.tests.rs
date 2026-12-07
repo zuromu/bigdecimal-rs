@@ -49,4 +49,15 @@ mod add_bigdecimals {
     impl_case!(case_10_0d00: "10" + "0.00" = "10.00");
     impl_case!(case_22132e2_0d0000: "22132e2" + "0.0000" = "2213200.0000");
     impl_case!(case_n316d79_0en6: "-316.79" + "0e-6" = "-316.790000");
+
+    #[test]
+    fn add_bigdecimal_refs_respects_context() {
+        let ctx = Context::default().with_prec(4).unwrap();
+        let lhs: BigDecimal = "1.23456".parse().unwrap();
+        let rhs: BigDecimal = "0.000001".parse().unwrap();
+        let expected: BigDecimal = "1.235".parse().unwrap();
+
+        let res = add_bigdecimal_refs(&lhs, &rhs, Some(&ctx));
+        assert_eq!(res.as_bigint_and_scale(), expected.as_bigint_and_scale());
+    }
 }
